@@ -1,0 +1,16 @@
+[Unit]
+Description=ll-js Telegram bot
+After=network-online.target
+
+[Service]
+Type=simple
+User=lljs
+WorkingDirectory=/opt/ll-js
+EnvironmentFile=/etc/ll-js/ll-js.env
+ExecStart=/usr/bin/node /opt/ll-js/src/launcher/ll-js.js --config /etc/ll-js/config
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

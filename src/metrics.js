@@ -1,0 +1,1 @@
+export class Metrics { #c=new Map(); inc(name,n=1){this.#c.set(name,(this.#c.get(name)||0)+n)} get(name){return this.#c.get(name)||0} toPrometheus(){return [...this.#c].map(([k,v])=>`# TYPE ${k} counter\n${k} ${v}`).join('\n')+'\n';} }
