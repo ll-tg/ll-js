@@ -117,17 +117,32 @@ export function validateMethodParams(method, params = {}) {
 }
 
 export class TelegramClient {
-  constructor(token, { fetchImpl = globalThis.fetch, schema = null, fileRoot = process.cwd(), maxUploadBytes = 16 * 1024 * 1024 } = {}) {
+  constructor(token, { fetchImpl = globalThis.fetch, schema = null, fileRoot = process.cwd(), maxUploadBytes = 16 * 1024 * 1024, rateIntervalMs = 1000 / 30 } = {}) {
     if (!token) throw new Error('Telegram token is required');
     this.base = `https://api.telegram.org/bot${token}`; this.fetch = fetchImpl; this.schema = schema;
     this.fileRoot = resolve(fileRoot); this.maxUploadBytes = maxUploadBytes;
+    if (!Number.isFinite(rateIntervalMs) || rateIntervalMs < 0) throw new RangeError('rateIntervalMs must be a non-negative finite number');
+    this.rateIntervalMs = rateIntervalMs; this.lastRequestAt = 0; this.requestQueue = Promise.resolve();
     this.webhookActive = false;
     return new Proxy(this, { get: (target, property, receiver) => {
       if (typeof property === 'string' && !(property in target) && property !== 'then') return params => target.call(property, params);
       return Reflect.get(target, property, receiver);
     } });
   }
-  async call(method, params = {}) {
+  async waitForRequestSlot() {
+    const slot = this.requestQueue.then(async () => {
+      const waitMs = this.rateIntervalMs - (Date.now() - this.lastRequestAt);
+      if (this.lastRequestAt && waitMs > 0) await new Promise(resolveDelay => setTimeout(resolveDelay, waitMs));
+      this.lastRequestAt = Date.now();
+    });
+    this.requestQueue = slot.catch(() => {});
+    await slot;
+  }
+  async call(method, params = {}) { return this.dispatch(method, params, 'json', false); }
+  async callForm(method, params = {}) { return this.dispatch(method, params, 'form', false); }
+  async callGet(method, params = {}) { return this.dispatch(method, params, 'get', false); }
+  async callChecked(method, params = {}) { return this.dispatch(method, params, 'json', true); }
+  async dispatch(method, params = {}, transport = 'json', requireSchema = false) {
     const canonical = canonicalMethod(method);
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error(`Parameters for ${canonical} must be an object`);
     validateMethodParams(canonical, params);
@@ -136,6 +151,7 @@ export class TelegramClient {
     // aliases (request_user and KeyboardButtonRequestUser) are accepted at
     // the public boundary instead of being rejected before normalization.
     const transformed = normalizeObjectAliases(structuredClone(params));
+    if (requireSchema && (!this.schema || typeof this.schema.validate !== 'function')) throw new Error('Telegram API schema catalog is required for callChecked');
     const check = this.schema?.validate(canonical, transformed);
     if (check && !check.ok) throw new Error(check.error);
     const attachments = new Map();
@@ -159,16 +175,39 @@ export class TelegramClient {
         for (const item of value) item.media = await upload(item.media, 'media');
       } else transformed[key] = await upload(value, key);
     }
-    let body, headers;
-    if (attachments.size) {
+    let body, headers, url = `${this.base}/${canonical}`, requestMethod = 'POST';
+    if (transport === 'get') {
+      if (attachments.size) throw new Error('Local file uploads are not supported with GET requests');
+      const query = new URLSearchParams();
+      for (const [key, value] of Object.entries(transformed)) {
+        if (value === undefined) continue;
+        query.append(key, value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value));
+      }
+      url += `?${query}`;
+      requestMethod = 'GET';
+    } else if (attachments.size) {
       const form = new FormData();
       for (const [key, value] of Object.entries(transformed)) form.append(key, typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value));
       for (const [name, attachment] of attachments) form.append(name, attachment.blob, attachment.filename);
       body = form; headers = undefined;
+    } else if (transport === 'form') {
+      const form = new URLSearchParams();
+      for (const [key, value] of Object.entries(transformed)) {
+        if (value === undefined) continue;
+        form.append(key, value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value));
+      }
+      body = form; headers = { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' };
     } else { body = JSON.stringify(transformed); headers = { 'content-type': 'application/json' }; }
-    const res = await this.fetch(`${this.base}/${canonical}`, { method: 'POST', headers, body });
+    await this.waitForRequestSlot();
+    const res = await this.fetch(url, { method: requestMethod, headers, body });
     const data = await res.json();
-    if (!res.ok || !data.ok) { const e = new Error(data.description || `Telegram request failed: ${res.status}`); e.retryAfter = data.parameters?.retry_after; throw e; }
+    if (!res.ok || !data.ok) {
+      const e = new Error(data.description || `Telegram request failed: ${res.status}`);
+      e.retryAfter = data.parameters?.retry_after;
+      e.errorCode = data.error_code;
+      e.parameters = data.parameters;
+      throw e;
+    }
     if (canonical === 'setWebhook') this.webhookActive = Boolean(transformed.url);
     if (canonical === 'deleteWebhook') this.webhookActive = false;
     return data.result;

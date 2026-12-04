@@ -35,6 +35,15 @@ test('authoritative schema exposes one canonical route per method', async () => 
   assert.equal(aliases.get('location'), 'sendLocation');
 });
 
+test('schema validation does not accept inherited values for required parameters', () => {
+  const inherited = Object.create({ chat_id: 42, text: 'not serialized' });
+  assert.deepEqual(fixtureSchema.validate('sendMessage', inherited), {
+    ok: false,
+    error: 'Missing required parameter(s) for sendMessage: chat_id, text',
+  });
+  assert.deepEqual(fixtureSchema.validate('sendMessage', { chat_id: 42, text: 'serialized' }), { ok: true });
+});
+
 test('raw native .js example is recognized and compiles with the runtime schema', async () => {
   const source = await readFile(new URL('../examples/shortest-syntax-bot.js', import.meta.url), 'utf8');
   assert.equal(looksLikeDsl(source), true);
@@ -146,6 +155,20 @@ test('TelegramClient rejects getUpdates while a webhook is active', async () => 
   await telegram.call('deleteWebhook');
   await telegram.call('getUpdates');
   assert.equal(requests, 3);
+});
+
+test('TelegramClient serializes requests at the configured interval', async () => {
+  const starts = [];
+  const telegram = new TelegramClient('token', {
+    rateIntervalMs: 25,
+    fetchImpl: async () => {
+      starts.push(Date.now());
+      return { ok: true, json: async () => ({ ok: true, result: true }) };
+    },
+  });
+  await Promise.all([telegram.call('getMe'), telegram.call('getMe')]);
+  assert.equal(starts.length, 2);
+  assert.ok(starts[1] - starts[0] >= 20, `requests were ${starts[1] - starts[0]}ms apart`);
 });
 
 test('nested update placeholders interpolate through arrays and objects', async () => {

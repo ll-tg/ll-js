@@ -19,6 +19,22 @@ import { BotRuntime, TelegramClient, fetchSchema, send, action, keyboard, mediaG
 
 The launcher and framework are JavaScript; bot source files use `.js` or `.mjs`. The CLI downloads `https://raw.githubusercontent.com/ll-tg/api/main/api.min.json` for the canonical API route catalog, positional schema inference, and runtime validation. No API schema database is checked in. `fetchSchema()` downloads the same schema when invoked by application code. `ApiSchema` validates known method and parameter names through `TelegramClient.call()`.
 
+### Application dependencies
+
+Library users may use packages from the JavaScript/Node ecosystem through normal Node ESM imports. Declare packages your application actually uses in its own `package.json`, install them using the package manager chosen for that application, and import them normally. For example, an application that elects to use Zod would declare `zod` as its own dependency and could validate input in a handler like this:
+
+```js
+import { z } from 'zod';
+
+const requestSchema = z.object({ name: z.string().min(1) });
+bot.route('text', ctx => {
+  const request = requestSchema.parse({ name: ctx.text });
+  return ctx.reply(`Hello, ${request.name}`);
+});
+```
+
+Lazygram does not auto-install packages, inspect `requires` declarations, or add application packages to this framework's manifest. The example is illustrative and does not add Zod as a framework dependency.
+
 ## Short route syntax in JavaScript
 
 A slash-command route can infer a Telegram API action from its canonical method-free route name. Arguments are positional; the shortest route form does not include an API method name or `name=value` assignment:
@@ -59,17 +75,23 @@ Placeholder expansion is provided for `{text}`, `{chat_id}`, `{message_id}`, `{u
 
 ## TelegramClient
 
-The explicit `telegram.call(method, params)` API remains available. Unknown method properties form callable API shorthand and are canonicalized before remote schema validation:
+The explicit `telegram.call(method, params)` API remains available and sends JSON POST requests. `callForm(method, params)` sends URL-encoded POST data when there are no local files, and multipart form data when local file uploads are needed. `callGet(method, params)` sends parameters as a URL query; arrays and objects are JSON-serialized, scalar values are stringified, and local file uploads are rejected. Unknown method properties form callable API shorthand and are canonicalized before any installed schema validation:
 
 ```js
 await telegram.send_message({ chat_id: 1, text: 'hello' });
 await telegram.sendMessage({ chat_id: 1, text: 'hello' });
 await telegram.answer_callback_query({ callback_query_id: id });
+await telegram.callForm('sendMessage', { chat_id: 1, text: 'hello' });
+await telegram.callGet('getMe');
 ```
+
+`call()` preserves its compatibility behavior: local deterministic validation and optional schema validation when a catalog is installed. `callChecked(method, params)` requires an installed schema catalog and runs its `validate()` check before dispatch; it rejects without making a request if the catalog is absent or validation fails. All helpers preserve aliases, per-client request pacing, and getUpdates/webhook mode guards. Telegram failures reject with `errorCode`, `parameters`, and `retryAfter` metadata when supplied by Telegram. Failed calls are not automatically retried; callers decide whether/how to act on `retryAfter`.
 
 Irregular API naming or parameters may require the canonical Telegram method and parameter names.
 
 `TelegramClient` accepts `fileRoot` and `maxUploadBytes` options; the CLI passes these values from runtime configuration. A local path in a media parameter (`photo`, `document`, `video`, `audio`, `animation`, `voice`, `video_note`, `thumbnail`, or album `media`) is uploaded using multipart form data. Local files must resolve under `fileRoot`, be regular files, and fit the configured size cap (16 MiB by default); traversal and symlink escapes are rejected. URLs and Telegram file IDs are passed through as ordinary values. Set `fileRoot` deliberately for production; it defaults to the current working directory.
+
+Telegram API request starts are serialized per client with a default interval of `1000 / 30` ms, matching the canonical client’s fixed request pacing. Set `rateIntervalMs` in the constructor to tune it; `0` disables the delay. This is not an automatic retry policy: failed calls reject immediately, and a returned Telegram `parameters.retry_after` is exposed as `error.retryAfter` for the caller to handle. It is per-client pacing, not a shared global or distributed rate limiter.
 
 At the Telegram object boundary, a keyboard button with `type: 'KeyboardButtonRequestUser'` and `request_user: {...}` is normalized to the current `KeyboardButtonRequestUsers` / `request_users` spelling. This recursive compatibility alias does not rewrite ordinary text values or unrelated objects.
 
@@ -94,4 +116,3 @@ The launcher accepts `--config`, `--mode`, `--port`, and `--allow-block`. `--all
 `InMemoryCoordinationBackend`, `coordinationBackend`, and `coordinationLease` provide the public coordination contract. `Metrics`, `durableOffset`, `saveOffset`, `loadConfig`, and `loadConfigFile` are also public operational APIs. The metrics endpoint and names should be exposed only on the trusted management interface.
 
 The runtime fetches the Telegram schema for shortest-syntax startup, so network access and upstream schema availability are startup prerequisites.
-

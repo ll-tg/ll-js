@@ -74,10 +74,12 @@ export class ApiSchema {
     const allowed = new Set(parameters.map(parameter => parameter.name));
     const unknown = Object.keys(params).filter(key => !allowed.has(key));
     if (unknown.length) return { ok: false, error: `Unknown parameter(s) for ${name}: ${unknown.join(', ')}` };
-    const missing = parameters.filter(isRequired).map(parameter => parameter.name).filter(name => !(name in params));
+    // Inherited values are not serialized by JSON.stringify and cannot satisfy
+    // a required Telegram parameter; only own input fields count here.
+    const missing = parameters.filter(isRequired).map(parameter => parameter.name).filter(name => !Object.hasOwn(params, name));
     if (missing.length) return { ok: false, error: `Missing required parameter(s) for ${name}: ${missing.join(', ')}` };
     for (const parameter of parameters) {
-      if (!(parameter.name in params) || !Array.isArray(parameter.types) || params[parameter.name] === null) continue;
+      if (!Object.hasOwn(params, parameter.name) || !Array.isArray(parameter.types) || params[parameter.name] === null) continue;
       const value = params[parameter.name];
       if (typeof value === 'string' && /^\{[^{}]+\}$/.test(value)) continue;
       const compatible = parameter.types.some(type => {
