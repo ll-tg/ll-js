@@ -8,6 +8,7 @@ export { Metrics } from './metrics.js';
 export { MemoryStore, assertStore } from './storage.js';
 export { loadConfig, loadConfigFile } from './config.js';
 export { PolicyManager } from './policy.js';
+export { IntervalScheduler } from './scheduler.js';
 export { parseDsl, registerDsl, looksLikeDsl } from './dsl.js';
 
 export { send, action, modifiers, keyboard, pollOptions, mediaGroup, sequence, messageParams, editTextParams, positional, canonicalAlias, apiRouteAliases, shortRouteAction } from './shortcuts.js';

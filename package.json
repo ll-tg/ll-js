@@ -16,7 +16,7 @@
   },
   "scripts": {
     "test": "node --test",
-    "check": "node --check src/index.js && node --check src/runtime.js && node --check src/policy.js && node --check src/shortcuts.js && node --check src/config.js && node --check src/schema.js && node --check src/telegram.js && node --check src/dsl.js && node --check src/spool.js && node --check src/storage.js && node --check src/tls.js && node --check src/metrics.js && node --check main.js && node --check bot.js && node --check src/launcher/ll-js.js && node --check examples/bot.js && node --check examples/shortest-syntax.js",
+    "check": "node --check src/index.js && node --check src/runtime.js && node --check src/policy.js && node --check src/scheduler.js && node --check src/shortcuts.js && node --check src/config.js && node --check src/schema.js && node --check src/telegram.js && node --check src/dsl.js && node --check src/spool.js && node --check src/storage.js && node --check src/tls.js && node --check src/metrics.js && node --check main.js && node --check bot.js && node --check src/launcher/ll-js.js && node --check examples/bot.js && node --check examples/shortest-syntax.js",
     "start": "node src/launcher/ll-js.js main.js",
     "bot": "node src/launcher/ll-js.js bot.js",
     "cli": "node src/launcher/ll-js.js"
