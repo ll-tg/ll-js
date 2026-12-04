@@ -1,4 +1,4 @@
-import { open, readFile, rename, mkdir, unlink, rmdir } from 'node:fs/promises';
+import { open, readFile, rename, mkdir, unlink, rmdir, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -119,10 +119,12 @@ function parseJournal(bytes) {
 }
 
 export class DurableQueue {
-  constructor({ capacity = 1024, spoolPath = '', deadLetterPath = '', maxRetries = 8, retryBaseMs = 1000, handler, metrics } = {}) {
+  constructor({ capacity = 1024, workers = 9, spoolPath = '', deadLetterPath = '', maxDeadLetterBytes = 0, maxRetries = 8, retryBaseMs = 1000, handler, metrics } = {}) {
     this.capacity = capacity;
+    this.workerCount = workers;
     this.spoolPath = spoolPath;
     this.deadLetterPath = deadLetterPath;
+    this.maxDeadLetterBytes = maxDeadLetterBytes;
     this.maxRetries = maxRetries;
     this.retryBaseMs = retryBaseMs;
     this.handler = handler;
@@ -209,7 +211,7 @@ export class DurableQueue {
     await this.open();
     this.running = true;
     this.workers = [];
-    for (let i = 0; i < 9; i++) this.#worker();
+    for (let i = 0; i < this.workerCount; i++) this.#worker();
   }
 
   async stop() {
@@ -244,9 +246,28 @@ export class DurableQueue {
           item.attempts++;
           if (item.attempts > this.maxRetries) {
             if (this.deadLetterPath) {
-              await appendDurably(this.deadLetterPath, { ...item, error: String(error) });
-              await this.#ack(item.id);
-              this.metrics?.inc('lljs_updates_dead_lettered_total');
+              try {
+                const record = { ...item, error: String(error) };
+                const framed = encodeRecord(record);
+                await this.#withSpoolOwner(() => withWriterLock(this.deadLetterPath, async () => {
+                  await ensure(this.deadLetterPath);
+                  let existingBytes = 0;
+                  try { existingBytes = (await stat(this.deadLetterPath)).size; }
+                  catch (statError) { if (statError.code !== 'ENOENT') throw statError; }
+                  if (this.maxDeadLetterBytes > 0 && existingBytes + framed.length > this.maxDeadLetterBytes) {
+                    throw new Error(`dead-letter queue exceeds configured ${this.maxDeadLetterBytes} byte limit`);
+                  }
+                  const file = await open(this.deadLetterPath, 'a');
+                  try { await file.writeFile(framed); await file.sync(); } finally { await file.close(); }
+                }));
+                await this.#ack(item.id);
+                this.metrics?.inc('lljs_updates_dead_lettered_total');
+              } catch (deadLetterError) {
+                this.metrics?.inc('lljs_dead_letter_write_errors_total');
+                this.inflight.delete(item.id);
+                await new Promise(resolve => setTimeout(resolve, Math.min(30000, this.retryBaseMs * 2 ** Math.min(item.attempts - 1, 6))));
+                this.items.push(item);
+              }
             } else {
               // Without durable dead-letter storage, do not convert a handler
               // rejection into a successful acknowledgement and data loss.

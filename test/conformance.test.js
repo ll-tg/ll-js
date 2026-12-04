@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ApiSchema, fetchSchema } from '../src/schema.js';
 import { apiRouteAliases, shortRouteAction } from '../src/shortcuts.js';
 import { parseDsl, looksLikeDsl, registerDsl } from '../src/dsl.js';
 import { TelegramClient } from '../src/telegram.js';
 import { BotRuntime } from '../src/runtime.js';
+import { DurableQueue } from '../src/spool.js';
+import { loadConfig, loadConfigFile } from '../src/config.js';
+import { watchTlsFiles } from '../src/tls.js';
 
 const fixtureSchema = new ApiSchema({
   version: 'conformance',
@@ -199,6 +204,19 @@ test('TelegramClient rejects getUpdates while a webhook is active', async () => 
   assert.equal(requests, 3);
 });
 
+test('TelegramClient rejects setWebhook after polling until deleteWebhook resets local mode', async () => {
+  let requests = 0;
+  const telegram = new TelegramClient('token', {
+    fetchImpl: async () => { requests += 1; return { ok: true, json: async () => ({ ok: true, result: [] }) }; },
+  });
+  await telegram.call('getUpdates');
+  await assert.rejects(telegram.call('setWebhook', { url: 'https://example.com/hook' }), /cannot be used after polling/);
+  assert.equal(requests, 1);
+  await telegram.call('deleteWebhook');
+  await telegram.call('setWebhook', { url: 'https://example.com/hook' });
+  assert.equal(requests, 3);
+});
+
 test('TelegramClient serializes requests at the configured interval', async () => {
   const starts = [];
   const telegram = new TelegramClient('token', {
@@ -241,4 +259,94 @@ test('webhook ingress fails closed without a secret and deduplicates update IDs'
       assert.equal(response.status, 500);
     } finally { await runtimeWithoutSecret.stop(); }
   } finally { await runtime.stop(); }
+});
+
+test('configured worker count is honored by the bounded update queue', async () => {
+  const runtime = new BotRuntime({ workers: 2, queueCapacity: 4, telegram: { call: async () => true } });
+  await runtime.start();
+  try {
+    assert.equal(runtime.config.workers, 2);
+    assert.equal(runtime.queue.workers.length, 2);
+  } finally { await runtime.stop(); }
+});
+
+test('polling mode rejects webhook updates and reports readiness only after successful polling', async () => {
+  const runtime = new BotRuntime({
+    mode: 'polling', port: 0, webhookSecret: 'secret', pollingTimeoutSeconds: 0,
+    telegram: { call: async method => { if (method === 'getUpdates') { await new Promise(resolve => setTimeout(resolve, 30)); return []; } return true; } },
+  });
+  await runtime.start();
+  try {
+    const base = `http://${runtime.config.host}:${runtime.server.address().port}`;
+    const readiness = await fetch(`${base}${runtime.config.readyPath}`);
+    assert.equal(readiness.status, 503);
+    const webhook = await fetch(`${base}${runtime.config.webhookPath}`, { method: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'secret' }, body: JSON.stringify({ update_id: 1 }) });
+    assert.equal(webhook.status, 404);
+    await new Promise(resolve => setTimeout(resolve, 45));
+    const readyAfterPoll = await fetch(`${base}${runtime.config.readyPath}`);
+    assert.equal(readyAfterPoll.status, 200);
+  } finally { await runtime.stop(); }
+});
+
+test('webhook byte limit is configurable and rejects oversized request bodies', async () => {
+  const runtime = new BotRuntime({ mode: 'webhook', port: 0, webhookSecret: 'secret', maxWebhookBytes: 32, telegram: { call: async () => true } });
+  await runtime.start();
+  try {
+    const response = await fetch(`http://${runtime.config.host}:${runtime.server.address().port}${runtime.config.webhookPath}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-telegram-bot-api-secret-token': 'secret' },
+      body: JSON.stringify({ update_id: 2, text: 'this request is larger than the configured byte limit' }),
+    });
+    assert.equal(response.status, 413);
+  } finally { await runtime.stop(); }
+});
+
+test('dead-letter size limit keeps the failed update pending instead of acknowledging it', async () => {
+  const metricValues = new Map();
+  const queue = new DurableQueue({
+    workers: 1, deadLetterPath: `${process.env.TMPDIR || '/tmp'}/lljs-dead-letter-${Date.now()}`, maxDeadLetterBytes: 1,
+    maxRetries: 0, retryBaseMs: 1, metrics: { inc: name => metricValues.set(name, (metricValues.get(name) || 0) + 1) },
+    handler: async () => { throw new Error('expected failure'); },
+  });
+  await queue.start();
+  assert.equal(await queue.enqueue({ update_id: 55 }), true);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await queue.stop();
+  assert.equal(queue.depth + queue.inflight.size, 1);
+  assert.ok(metricValues.get('lljs_dead_letter_write_errors_total') > 0);
+});
+
+test('runtime config validates worker and ingress/dedup limits and loads their TOML example', async () => {
+  assert.equal(loadConfig({ workers: 2, maxWebhookBytes: 2048, webhookDedupWindowMs: 1000 }).workers, 2);
+  assert.throws(() => loadConfig({ workers: 0 }), /workers must be a positive integer/);
+  assert.throws(() => loadConfig({ maxWebhookBytes: 0 }), /maxWebhookBytes must be a positive integer/);
+  const config = await loadConfigFile(new URL('../configs/config.toml.example', import.meta.url));
+  assert.equal(config.maxDeadLetterBytes, 67108864);
+  assert.equal(config.maxWebhookBytes, 4194304);
+  assert.equal(config.webhookDedupWindowMs, 600000);
+  const directory = await mkdtemp(join(tmpdir(), 'lljs-config-'));
+  try {
+    const path = join(directory, 'security.toml');
+    await writeFile(path, '[security]\ntls_cert = "server.crt"\ntls_key = "server.key"\ntls_auto_reload = true\ntls_reload_seconds = 5\n');
+    const security = await loadConfigFile(path);
+    assert.equal(security.tlsAutoReload, true);
+    assert.equal(security.tlsReloadIntervalMs, 5000);
+    assert.equal(security.tlsCert, 'server.crt');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('TLS watcher reloads changed certificate material and can be stopped', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lljs-tls-watch-'));
+  try {
+    const cert = join(directory, 'cert.pem'), key = join(directory, 'key.pem');
+    await writeFile(cert, 'cert-v1'); await writeFile(key, 'key-v1');
+    const reloads = [];
+    const server = { setSecureContext: value => reloads.push(value) };
+    const stop = await watchTlsFiles(server, { cert, key, intervalMs: 5 });
+    await writeFile(cert, 'certificate-version-two');
+    await new Promise(resolve => setTimeout(resolve, 25));
+    stop();
+    assert.equal(reloads.length, 1);
+    assert.equal(reloads[0].cert.toString(), 'certificate-version-two');
+    assert.equal(reloads[0].key.toString(), 'key-v1');
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

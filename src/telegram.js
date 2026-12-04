@@ -123,7 +123,7 @@ export class TelegramClient {
     this.fileRoot = resolve(fileRoot); this.maxUploadBytes = maxUploadBytes;
     if (!Number.isFinite(rateIntervalMs) || rateIntervalMs < 0) throw new RangeError('rateIntervalMs must be a non-negative finite number');
     this.rateIntervalMs = rateIntervalMs; this.lastRequestAt = 0; this.requestQueue = Promise.resolve();
-    this.webhookActive = false;
+    this.updateMode = 'unset';
     return new Proxy(this, { get: (target, property, receiver) => {
       if (typeof property === 'string' && !(property in target) && property !== 'then') return params => target.call(property, params);
       return Reflect.get(target, property, receiver);
@@ -146,7 +146,8 @@ export class TelegramClient {
     const canonical = canonicalMethod(method);
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error(`Parameters for ${canonical} must be an object`);
     validateMethodParams(canonical, params);
-    if (canonical === 'getUpdates' && this.webhookActive) throw new Error('getUpdates cannot be used while a webhook is active');
+    if (canonical === 'getUpdates' && this.updateMode === 'webhook') throw new Error('Telegram getUpdates cannot be used while a webhook is active; call deleteWebhook first');
+    if (canonical === 'setWebhook' && this.updateMode === 'polling') throw new Error('Telegram setWebhook cannot be used after polling on this client; call deleteWebhook or create a new client');
     // Validate the wire representation so documented legacy Telegram object
     // aliases (request_user and KeyboardButtonRequestUser) are accepted at
     // the public boundary instead of being rejected before normalization.
@@ -208,10 +209,12 @@ export class TelegramClient {
       e.parameters = data.parameters;
       throw e;
     }
-    if (canonical === 'setWebhook') this.webhookActive = Boolean(transformed.url);
-    if (canonical === 'deleteWebhook') this.webhookActive = false;
+    if (canonical === 'setWebhook') this.updateMode = 'webhook';
+    if (canonical === 'getUpdates') this.updateMode = 'polling';
+    if (canonical === 'deleteWebhook') this.updateMode = 'unset';
     return data.result;
   }
+  resetUpdateMode() { this.updateMode = 'unset'; }
 }
 
 export { canonicalMethod };

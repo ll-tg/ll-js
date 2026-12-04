@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFile, open, rename, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { createTlsServer } from './tls.js';
+import { createTlsServer, watchTlsFiles } from './tls.js';
 import { DurableQueue } from './spool.js';
 import { assertCoordinationBackend } from './coordination.js';
 import { Metrics } from './metrics.js';
@@ -155,7 +155,7 @@ export class BotRuntime {
     }
     this.policy = new PolicyManager(this.config.policy, { rateLimit: this.config.rateLimit });
     this.metrics = new Metrics(); this.handlers = []; this.hooks = {}; this.middlewares = []; this.rateBuckets = new Map(); this.routes = { commands: [], texts: [], events: new Map() };
-    this.server = null; this.ready = false; this.stopping = false; this.offset = 0; this.pollTask = null; this.webhookIds = new Map();
+    this.server = null; this.stopTlsReload = null; this.ready = false; this.pollReady = false; this.stopping = false; this.offset = 0; this.pollTask = null; this.webhookIds = new Map();
     this.scheduler = new IntervalScheduler(); this.schedulerStarted = false;
     this.queue = new DurableQueue({ ...this.config, metrics: this.metrics, handler: u => this.#handle(u) });
   }
@@ -394,6 +394,16 @@ export class BotRuntime {
       this.server = this.config.tlsCert || this.config.tlsKey
         ? createTlsServer(this, { cert: this.config.tlsCert, key: this.config.tlsKey, ca: this.config.tlsCa })
         : createServer((req, res) => this.#http(req, res));
+      if (this.config.tlsAutoReload) this.stopTlsReload = await watchTlsFiles(this.server, {
+        cert: this.config.tlsCert, key: this.config.tlsKey, ca: this.config.tlsCa,
+        intervalMs: this.config.tlsReloadIntervalMs,
+        onError: () => this.metrics.inc('lljs_tls_reload_errors_total'),
+      });
+      this.server.headersTimeout = 5_000;
+      this.server.requestTimeout = 15_000;
+      this.server.timeout = 15_000;
+      this.server.keepAliveTimeout = 60_000;
+      this.server.maxHeadersCount = 100;
       await new Promise((resolve, reject) => {
         const onError = error => { this.server.off('listening', onListening); reject(error); };
         const onListening = () => { this.server.off('error', onError); resolve(); };
@@ -402,12 +412,14 @@ export class BotRuntime {
         this.server.listen(this.config.port, this.config.host);
       });
     } catch (error) {
+      this.stopTlsReload?.(); this.stopTlsReload = null;
       this.server = null;
       this.ready = false;
       await this.queue.stop();
       throw error;
     }
     this.ready = true;
+    this.pollReady = this.config.mode !== 'polling';
     if (this.config.mode === 'polling') this.pollTask = this.#pollLoop();
     this.scheduler.start();
     this.schedulerStarted = true;
@@ -427,6 +439,7 @@ export class BotRuntime {
         continue;
       }
       if (!lease) {
+        this.pollReady = false;
         this.metrics.inc('lljs_poller_lease_waits_total');
         if (!this.stopping) await new Promise(resolve => setTimeout(resolve, retryMs));
         continue;
@@ -453,10 +466,12 @@ export class BotRuntime {
             const renewed = await this.coordinationBackend.renewLease({ key, owner, fencingToken: lease.fencingToken, ttlMs });
             if (!renewed) {
               owned = false;
+              this.pollReady = false;
               this.metrics.inc('lljs_poller_lease_lost_total');
             }
           } catch {
             owned = false;
+            this.pollReady = false;
             this.metrics.inc('lljs_poller_lease_errors_total');
           }
         }
@@ -488,7 +503,9 @@ export class BotRuntime {
         }
         if (this.stopping || !isOwner()) break;
         const result = await this.config.telegram?.call('getUpdates', { offset: this.offset, limit: this.config.pollingLimit, timeout: this.config.pollingTimeoutSeconds });
+        if (!Array.isArray(result)) throw new Error('Telegram getUpdates did not return an update array');
         if (this.stopping || !isOwner()) break;
+        this.pollReady = true;
         for (const update of result || []) {
           if (this.stopping || !isOwner()) break;
           const admission = await this.#admitUpdate(update, 'polling');
@@ -507,6 +524,7 @@ export class BotRuntime {
         }
         backoffMs = 1000;
       } catch {
+        this.pollReady = false;
         this.metrics.inc('lljs_poll_errors_total');
         if (!this.stopping && isOwner()) {
           await new Promise(r => setTimeout(r, backoffMs));
@@ -515,8 +533,8 @@ export class BotRuntime {
       }
     }
   }
-  async #http(req, res) { if (req.method === 'GET' && req.url === this.config.healthPath) return this.#json(res, 200, { status: 'ok' }); if (req.method === 'GET' && req.url === this.config.readyPath) return this.#json(res, this.ready && !this.stopping ? 200 : 503, { ready: this.ready && !this.stopping }); if (req.method === 'GET' && req.url === this.config.metricsPath) { res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' }); return res.end(this.metrics.toPrometheus() + `lljs_queue_depth ${this.queue.depth}\n`); } if (req.method === 'POST' && req.url === this.config.webhookPath) return this.#webhook(req, res); res.writeHead(404); res.end('not found'); }
-  async #webhook(req, res) { if (this.stopping) return this.#json(res, 503, { error: 'shutting down' }); if (!this.config.webhookSecret) { this.metrics.inc('lljs_webhook_rejected_total'); return this.#json(res, 500, { error: 'webhook secret is not configured' }); } if (!secretsMatch(req.headers['x-telegram-bot-api-secret-token'] || '', this.config.webhookSecret)) { this.metrics.inc('lljs_webhook_rejected_total'); return this.#json(res, 403, { error: 'forbidden' }); } const chunks = []; let size = 0; for await (const chunk of req) { size += chunk.length; if (size > 1024 * 1024) { res.writeHead(413); return res.end('payload too large'); } chunks.push(chunk); } try { const update = JSON.parse(Buffer.concat(chunks, size).toString('utf8')); if (!update || typeof update !== 'object' || Array.isArray(update) || !Number.isSafeInteger(update.update_id) || update.update_id < 0) throw new Error('webhook update must contain a non-negative integer update_id'); const id = String(update.update_id); if (this.webhookIds.has(id)) return this.#json(res, 202, { accepted: true, duplicate: true }); const admission = await this.#admitUpdate(update, 'webhook'); if (!admission.allow) { const status = admission.error ? 500 : admission.stage === 'rate' ? 429 : 403; return this.#json(res, status, { accepted: false, stage: admission.stage }); } const accepted = await this.queue.enqueue(admission.update); if (accepted) { this.webhookIds.set(id, Date.now()); if (this.webhookIds.size > 100000) this.webhookIds.delete(this.webhookIds.keys().next().value); } return this.#json(res, accepted ? 202 : 429, { accepted }); } catch { this.metrics.inc('lljs_webhook_invalid_total'); return this.#json(res, 400, { error: 'invalid Telegram update object' }); } }
+  async #http(req, res) { if (req.method === 'GET' && req.url === this.config.healthPath) return this.#json(res, 200, { status: 'ok' }); const isReady = this.ready && !this.stopping && this.queue.running && (this.config.mode !== 'polling' || this.pollReady); if (req.method === 'GET' && req.url === this.config.readyPath) return this.#json(res, isReady ? 200 : 503, { ready: isReady }); if (req.method === 'GET' && req.url === this.config.metricsPath) { res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' }); return res.end(this.metrics.toPrometheus() + `lljs_queue_depth ${this.queue.depth}\nlljs_queue_inflight ${this.queue.inflight.size}\n`); } if (req.method === 'POST' && req.url === this.config.webhookPath) { if (this.config.mode === 'polling') { res.writeHead(404); return res.end('not found'); } return this.#webhook(req, res); } res.writeHead(404); res.end('not found'); }
+  async #webhook(req, res) { if (this.stopping) return this.#json(res, 503, { error: 'shutting down' }); if (!this.config.webhookSecret) { this.metrics.inc('lljs_webhook_rejected_total'); return this.#json(res, 500, { error: 'webhook secret is not configured' }); } if (!secretsMatch(req.headers['x-telegram-bot-api-secret-token'] || '', this.config.webhookSecret)) { this.metrics.inc('lljs_webhook_rejected_total'); return this.#json(res, 403, { error: 'forbidden' }); } const chunks = []; let size = 0; for await (const chunk of req) { size += chunk.length; if (size > this.config.maxWebhookBytes) { this.metrics.inc('lljs_webhook_rejected_total'); res.writeHead(413); return res.end('payload too large'); } chunks.push(chunk); } try { const update = JSON.parse(Buffer.concat(chunks, size).toString('utf8')); if (!update || typeof update !== 'object' || Array.isArray(update) || !Number.isSafeInteger(update.update_id) || update.update_id < 0) throw new Error('webhook update must contain a non-negative integer update_id'); const now = Date.now(); for (const [key, acceptedAt] of this.webhookIds) if (now - acceptedAt > this.config.webhookDedupWindowMs) this.webhookIds.delete(key); const id = String(update.update_id); if (this.webhookIds.has(id)) return this.#json(res, 202, { accepted: true, duplicate: true }); const admission = await this.#admitUpdate(update, 'webhook'); if (!admission.allow) { const status = admission.error ? 500 : admission.stage === 'rate' ? 429 : 403; return this.#json(res, status, { accepted: false, stage: admission.stage }); } const accepted = await this.queue.enqueue(admission.update); if (accepted) { this.webhookIds.set(id, now); while (this.webhookIds.size > this.config.webhookDedupMaxEntries) this.webhookIds.delete(this.webhookIds.keys().next().value); } return this.#json(res, accepted ? 202 : 429, { accepted }); } catch { this.metrics.inc('lljs_webhook_invalid_total'); return this.#json(res, 400, { error: 'invalid Telegram update object' }); } }
   #json(res, status, obj) { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); }
   #hooks(name) { for (const fn of this.hooks[name] || []) Promise.resolve(fn(this)).catch(() => {}); }
   async reload(register) {
@@ -542,7 +560,7 @@ export class BotRuntime {
     if (wasRunning) await this.start();
     return this;
   }
-  async stop() { this.stopping = true; this.ready = false; await this.scheduler.stop(); if (this.pollTask) { await this.pollTask; this.pollTask = null; } await this.queue.stop(); if (this.server) await new Promise(r => this.server.close(r)); this.server = null; await this.queue.compact(); this.#hooks('stopped'); }
+  async stop() { this.stopping = true; this.ready = false; this.pollReady = false; await this.scheduler.stop(); if (this.pollTask) { await this.pollTask; this.pollTask = null; } await this.queue.stop(); if (this.server) await new Promise(r => this.server.close(r)); this.stopTlsReload?.(); this.stopTlsReload = null; this.server = null; await this.queue.compact(); this.#hooks('stopped'); }
 }
 export async function durableOffset(path) { try { return Number(await readFile(path, 'utf8')) || 0; } catch (e) { if (e.code !== 'ENOENT') throw e; return 0; } }
 export async function saveOffset(path, offset) {

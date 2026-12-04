@@ -378,7 +378,7 @@ export function registerDsl(runtime, program, { permissions = [] } = {}) {
   const allowed = new Set(permissions.map(value => value.startsWith('block.') ? value : `block.${value.replace(':', '.')}`));
   for (const block of program.blocks) {
     const cap = `block.${block.language}.${block.name}`;
-    if (!allowed.has(cap)) throw diagnostic(block.line, `permission denied for ${block.language}:${block.name}; grant with --allow-block ${block.language}:${block.name}`);
+    if (!allowed.has(cap)) throw diagnostic(block.line, 'language-block execution is excluded in ll-js; use a JavaScript module that exports register(runtime, telegram)');
   }
   const handlers = new Map(program.blocks.map(block => [`${block.language}:${block.name}`, makeBlockHandler(block)]));
   if (!program.routes.length) {
