@@ -23,7 +23,6 @@ callback_query:approve "Approved" alert
 /photo "A photo" ./assets/photo.jpg
 ```
 
-Save the source with the native `.js` or `.mjs` extension and run it directly, with no imports, `.lz` file, or companion file:
 
 ```sh
 export TELEGRAM_BOT_TOKEN="your-token"
@@ -96,4 +95,4 @@ npm run check
 
 The test suite uses Node's built-in test runner; no third-party runtime dependencies are required. See API.md and SECURITY.md for API and deployment details. shortest-syntax-bot.js is raw, import-free DSL stored with the required `.js` extension and launched by `ll-js`; shortest-syntax.js shows the regular JavaScript module API.
 
-To run the exact raw DSL example in shortest-syntax-bot.js, invoke it directly with `ll-js examples/shortest-syntax-bot.js` (set `TELEGRAM_BOT_TOKEN` first). The CLI reads the provided source path and detects DSL from its contents, so `.js` is accepted as a filename extension; it is not a JavaScript module and needs no import, wrapper, or `.lz` companion. This command starts a real bot runtime and contacts Telegram, so do not use it as a parser-only check.
+To run the exact raw DSL example in shortest-syntax-bot.js, invoke it directly with `ll-js examples/shortest-syntax-bot.js` (set `TELEGRAM_BOT_TOKEN` first). This command starts a real bot runtime and contacts Telegram, so do not use it as a parser-only check.

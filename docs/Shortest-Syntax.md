@@ -1,6 +1,6 @@
 # Lazygram shortest routes in JavaScript
 
-This repository is the JavaScript port of lazygram. Use native `.js` or `.mjs` source files; **no `.lz` source file or import/registration boilerplate is required for raw shortest syntax**. The parser supports lazygram's non-block route syntax directly in a native JavaScript-extension source file. The shared reference is the `Shortest-Syntax.md` guide.
+The parser supports non-block route syntax directly in a native JavaScript-extension source file. The shared reference is the `Shortest-Syntax.md` guide.
 
 ## Entrypoints and startup
 

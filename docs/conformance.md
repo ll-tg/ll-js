@@ -1,6 +1,6 @@
 # JavaScript parity and conformance matrix
 
-Scope: compare this JavaScript/Node repository with the canonical `/tmp/lazygram-audit/lazygram` behavior for user-visible syntax, API calls, and operational behavior. Native `@language` blocks and alternate-language execution are deliberately excluded; dependencies and handlers remain native to JavaScript/Node. “Implemented” describes this repository, not a claim that every edge case in the canonical runtime is reproduced.
+Scope: document this JavaScript/Node implementation for user-visible syntax, API calls, and operational behavior. Native `@language` blocks and alternate-language execution are deliberately excluded; dependencies and handlers remain native to JavaScript/Node. “Implemented” describes this repository, not a claim that every edge case in the canonical runtime is reproduced.
 
 | Area | ll-js status | Notes / remaining differences |
 |---|---|---|
@@ -17,4 +17,4 @@ Scope: compare this JavaScript/Node repository with the canonical `/tmp/lazygram
 
 ## Verification
 
-This matrix is based on the checked-in ll-js implementation, the canonical shortest-syntax documentation, and canonical `lazygram/api/client.go` / `semantics.go`. Run `npm test`, `npm run check`, and `git diff --check` in this repository before treating changes as verified. A passing test suite does not imply complete Telegram API or platform parity.
+This matrix is based on the checked-in ll-js implementation and its shared shortest-syntax reference. Run `npm test`, `npm run check`, and `git diff --check` in this repository before treating changes as verified. A passing test suite does not imply complete Telegram API or platform parity.
