@@ -83,10 +83,16 @@ function schemaParameters(schema, method) {
   const entry = schemaMethod(schema, method);
   return Array.isArray(entry?.parameters) ? entry.parameters : Array.isArray(entry?.params) ? entry.params : Array.isArray(entry?.fields) ? entry.fields : [];
 }
+function requiredParameter(parameter) {
+  return parameter.required === true || parameter.required === 'true' || parameter.is_required === true || parameter.optional === false;
+}
 function schemaParameterNames(schema, method) {
-  return schemaParameters(schema, method)
-    .filter(parameter => typeof parameter?.name === 'string' && parameter.name !== 'chat_id')
-    .map(parameter => parameter.name);
+  const parameters = schemaParameters(schema, method).filter(parameter => typeof parameter?.name === 'string' && parameter.name !== 'chat_id');
+  const declared = new Set(parameters.map(parameter => parameter.name));
+  const names = [...new Set((POSITIONAL[method] || []).filter(name => declared.has(name)))];
+  for (const parameter of parameters) if (requiredParameter(parameter) && !names.includes(parameter.name)) names.push(parameter.name);
+  for (const parameter of parameters) if (!names.includes(parameter.name)) names.push(parameter.name);
+  return names;
 }
 function pollExtraParams(method, values, schema) {
   const declared = new Set(schemaParameterNames(schema, method));
@@ -217,11 +223,22 @@ export function shortRouteAction(route, args, schema = null) {
       const hasChat = declared.some(parameter => parameter?.name === 'chat_id');
       if (hasChat && params.chat_id === undefined) params.chat_id = '{chat_id}';
       const optionKeys = new Set(declared.map(parameter => parameter?.name).filter(Boolean));
+      const mediaKey = ({ sendAudio: 'audio', sendVideo: 'video', sendAnimation: 'animation', sendVoice: 'voice' })[method];
+      if (mediaKey && values.length >= 2) {
+        const looksLikeMedia = value => typeof value === 'string' && /^(?:https?:\/\/|attach:\/\/|\.?\/|[A-Za-z]:[\\/])|\.(?:mp3|m4a|ogg|oga|opus|wav|mp4|mov|webm|gif)$/i.test(value);
+        if (looksLikeMedia(values[0]) && !looksLikeMedia(values[1])) throw new TypeError(`/${route} uses canonical order: caption first, media second`);
+        params.caption = values[0];
+        params[mediaKey] = values[1];
+        values.splice(0, 2);
+      } else if (mediaKey && values.length === 1) {
+        params[mediaKey] = values.shift();
+      }
       const candidate = values.at(-1);
       const options = objectValue(candidate) && Object.keys(candidate).some(key => optionKeys.has(key)) ? values.pop() : null;
       const parameterNames = schemaParameterNames(schema, method);
-      if (values.length > parameterNames.length) throw new TypeError(`Too many positional arguments for /${route}`);
-      for (let index = 0; index < values.length; index++) params[parameterNames[index]] = values[index];
+      const remainingNames = parameterNames.filter(name => params[name] === undefined);
+      if (values.length > remainingNames.length) throw new TypeError(`Too many positional arguments for /${route}`);
+      for (let index = 0; index < values.length; index++) params[remainingNames[index]] = values[index];
       if (options) Object.assign(params, options);
     }
   }

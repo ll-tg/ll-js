@@ -89,7 +89,7 @@ function parseValue(raw, line) {
     if (!value.endsWith(']')) throw diagnostic(line, 'malformed array value');
     const inner = value.slice(1, -1).trim();
     if (!inner) return [];
-    return splitTopLevel(inner, ',', line).map(part => parseValue(part, line));
+    return splitValues(inner, line).map(part => parseValue(part, line));
   }
   if (value[0] === '{') {
     try { return JSON.parse(value); } catch (error) { throw diagnostic(line, `malformed JSON object: ${error.message}`); }
@@ -257,7 +257,7 @@ function parseSequence(raw, line) {
   return { kind: 'sequence', first, media };
 }
 function compileRoute(pattern, rawArgs, schema, line) {
-  if (rawArgs.includes('|')) return { pattern, action: parseSequence(rawArgs, line) };
+  if (splitTopLevel(rawArgs, '|', line).length > 1) return { pattern, action: parseSequence(rawArgs, line) };
   if (/^[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(rawArgs)) throw diagnostic(line, 'API method wrappers are not canonical; use the method-free route with positional values');
   const blockRef = rawArgs.match(/^([A-Za-z][A-Za-z0-9_-]*):([A-Za-z0-9_-]+)$/);
   if (blockRef) throw diagnostic(line, `language-block route targets are not supported in the JavaScript port: ${blockRef[1]}:${blockRef[2]}`);
@@ -405,7 +405,7 @@ export function registerDsl(runtime, program, { permissions = [] } = {}) {
           const params = replacePlaceholders(action.params, ctx);
           return runtime.method(action.method, params);
         }
-        case 'callback': return runtime.method('answerCallbackQuery', { callback_query_id: ctx.value?.id, text: action.text, ...(action.alert ? { show_alert: true } : {}) });
+        case 'callback': return runtime.method('answerCallbackQuery', { callback_query_id: ctx.value?.id, text: replacePlaceholders(action.text, ctx), ...(action.alert ? { show_alert: true } : {}) });
         case 'inline': return runtime.method('answerInlineQuery', { inline_query_id: ctx.value?.id, results: replacePlaceholders(action.results, ctx) });
         case 'block': return handlers.get(`${action.language}:${action.name}`)(ctx);
         case 'sequence': {
@@ -446,7 +446,7 @@ function payloadMatches(ctx, expected) {
 function placeholderFields(ctx) {
   const value = ctx.value || {}, event = ctx.event || '', id = value.id;
   return {
-    text: ctx.text || value.text, chat_id: ctx.chat?.id ?? value.chat_id ?? value.chat?.id,
+    text: ctx.text || value.text || value.message?.text, chat_id: ctx.chat?.id ?? value.chat_id ?? value.chat?.id ?? value.message?.chat?.id,
     message_id: ctx.message?.message_id ?? value.message_id ?? value.message?.message_id,
     user_id: ctx.from?.id ?? value.user_id ?? value.from?.id ?? value.user?.id,
     data: value.data, query: value.query, invoice_payload: value.invoice_payload,

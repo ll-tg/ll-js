@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { ApiSchema, fetchSchema } from '../src/schema.js';
 import { apiRouteAliases, shortRouteAction } from '../src/shortcuts.js';
-import { parseDsl, looksLikeDsl } from '../src/dsl.js';
+import { parseDsl, looksLikeDsl, registerDsl } from '../src/dsl.js';
 import { TelegramClient } from '../src/telegram.js';
 import { BotRuntime } from '../src/runtime.js';
 
@@ -13,11 +13,16 @@ const fixtureSchema = new ApiSchema({
     { name: 'sendMessage', parameters: [{ name: 'chat_id', required: true }, { name: 'text', required: true }, { name: 'reply_markup' }, { name: 'reply_parameters' }, { name: 'parse_mode' }, { name: 'disable_notification' }] },
     { name: 'sendPhoto', parameters: [{ name: 'chat_id', required: true }, { name: 'photo', required: true }, { name: 'caption' }] },
     { name: 'sendLocation', parameters: [{ name: 'chat_id', required: true }, { name: 'latitude', required: true, types: ['Float'] }, { name: 'longitude', required: true, types: ['Float'] }] },
+    { name: 'sendAudio', parameters: [{ name: 'chat_id', required: true }, { name: 'audio', required: true }, { name: 'caption' }] },
+    { name: 'sendVideo', parameters: [{ name: 'chat_id', required: true }, { name: 'video', required: true }, { name: 'caption' }] },
+    { name: 'sendAnimation', parameters: [{ name: 'chat_id', required: true }, { name: 'animation', required: true }, { name: 'caption' }] },
+    { name: 'sendVoice', parameters: [{ name: 'chat_id', required: true }, { name: 'voice', required: true }, { name: 'caption' }] },
     { name: 'sendPoll', parameters: [{ name: 'chat_id', required: true }, { name: 'question', required: true }, { name: 'options', required: true }, { name: 'question_parse_mode' }, { name: 'disable_notification' }] },
     { name: 'sendMediaGroup', parameters: [{ name: 'chat_id', required: true }, { name: 'media', required: true }] },
     { name: 'answerCallbackQuery', parameters: [{ name: 'callback_query_id', required: true }, { name: 'text' }, { name: 'show_alert' }] },
     { name: 'pinChatMessage', parameters: [{ name: 'chat_id', required: true }, { name: 'message_id', required: true }, { name: 'disable_notification' }] },
     { name: 'sendDocument', parameters: [{ name: 'chat_id', required: true }, { name: 'document', required: true }, { name: 'caption' }] },
+    { name: 'setStickerSetThumbnail', parameters: [{ name: 'name', required: true }, { name: 'user_id', required: true }, { name: 'thumbnail' }, { name: 'format', required: true }] },
   ],
 });
 
@@ -58,6 +63,43 @@ test('canonical parser rejects wrappers, assignments, malformed values, and exce
   assert.throws(() => parseDsl('/location 1', { schema: fixtureSchema }), /requires latitude then longitude/);
   assert.throws(() => parseDsl('/send "ok" [broken]', { schema: fixtureSchema }), /Label:callback/);
   assert.throws(() => parseDsl('/photo https://example.com/a.jpg "caption"', { schema: fixtureSchema }), /canonical order/);
+});
+
+test('quoted pipes remain reply text and bare array atoms accept whitespace separators', () => {
+  const reply = parseDsl('/start "Use | to separate values"', { schema: fixtureSchema });
+  assert.equal(reply.routes[0].action.kind, 'reply');
+  assert.equal(reply.routes[0].action.text, 'Use | to separate values');
+
+  const poll = parseDsl('/poll "Tea?" [Yes No]', { schema: fixtureSchema });
+  assert.deepEqual(poll.routes[0].action.params.options, ['Yes', 'No']);
+});
+
+test('generic canonical API routes assign required positional fields before optional schema fields', () => {
+  const action = shortRouteAction('sticker-set-thumbnail', ['set-name', 42, 'static', 'thumb.png'], fixtureSchema);
+  assert.deepEqual(action.params, { name: 'set-name', user_id: 42, format: 'static', thumbnail: 'thumb.png' });
+});
+
+test('audio, video, animation, and voice routes use the canonical caption-first media order', () => {
+  for (const [route, method, key] of [
+    ['audio', 'sendAudio', 'audio'],
+    ['video', 'sendVideo', 'video'],
+    ['animation', 'sendAnimation', 'animation'],
+    ['voice', 'sendVoice', 'voice'],
+  ]) {
+    const action = shortRouteAction(route, ['A caption', 'https://example.com/media'], fixtureSchema);
+    assert.equal(action.method, method);
+    assert.deepEqual(action.params, { chat_id: '{chat_id}', caption: 'A caption', [key]: 'https://example.com/media' });
+    assert.throws(() => shortRouteAction(route, ['https://example.com/media', 'A caption'], fixtureSchema), /canonical order/);
+  }
+});
+
+test('raw DSL callback replies interpolate update placeholders', async () => {
+  const calls = [];
+  const runtime = new BotRuntime({ telegram: { call: async (method, params) => { calls.push({ method, params }); return true; } } });
+  const program = parseDsl('callback_query "Approved for {user_id} in {chat_id}: {text}"', { schema: fixtureSchema });
+  registerDsl(runtime, program);
+  await runtime.handleUpdate({ callback_query: { id: 'query-1', from: { id: 42 }, data: 'approve', message: { message_id: 5, text: 'Open', chat: { id: 77 } } } });
+  assert.deepEqual(calls, [{ method: 'answerCallbackQuery', params: { callback_query_id: 'query-1', text: 'Approved for 42 in 77: Open' } }]);
 });
 
 test('legacy Telegram request_user object aliases are normalized before schema validation', async () => {
