@@ -8,6 +8,7 @@ import { assertCoordinationBackend } from './coordination.js';
 import { Metrics } from './metrics.js';
 import { loadConfig } from './config.js';
 import { PolicyManager } from './policy.js';
+import { IntervalScheduler } from './scheduler.js';
 import { keyboard, mediaGroup, pollOptions, modifiers, sequence, editTextParams, shortRouteAction, apiRouteAliases, canonicalAlias, compactOptions } from './shortcuts.js';
 
 const UPDATE_EVENTS = new Set([
@@ -155,9 +156,15 @@ export class BotRuntime {
     this.policy = new PolicyManager(this.config.policy, { rateLimit: this.config.rateLimit });
     this.metrics = new Metrics(); this.handlers = []; this.hooks = {}; this.middlewares = []; this.rateBuckets = new Map(); this.routes = { commands: [], texts: [], events: new Map() };
     this.server = null; this.ready = false; this.stopping = false; this.offset = 0; this.pollTask = null; this.webhookIds = new Map();
+    this.scheduler = new IntervalScheduler(); this.schedulerStarted = false;
     this.queue = new DurableQueue({ ...this.config, metrics: this.metrics, handler: u => this.#handle(u) });
   }
   onUpdate(fn) { this.handlers.push(fn); return this; }
+  schedule(task) {
+    if (this.schedulerStarted || this.stopping) throw new Error('scheduled tasks must be registered before runtime start');
+    this.scheduler.add(task);
+    return this;
+  }
   use(fn) { if (typeof fn !== 'function') throw new TypeError('use(middleware) requires a function'); this.middlewares.push(fn); return this; }
   middleware(fn) { return this.use(fn); }
   feature(name) {
@@ -402,6 +409,8 @@ export class BotRuntime {
     }
     this.ready = true;
     if (this.config.mode === 'polling') this.pollTask = this.#pollLoop();
+    this.scheduler.start();
+    this.schedulerStarted = true;
     this.#hooks('ready');
     return this;
   }
@@ -533,7 +542,7 @@ export class BotRuntime {
     if (wasRunning) await this.start();
     return this;
   }
-  async stop() { this.stopping = true; this.ready = false; if (this.pollTask) { await this.pollTask; this.pollTask = null; } await this.queue.stop(); if (this.server) await new Promise(r => this.server.close(r)); this.server = null; await this.queue.compact(); this.#hooks('stopped'); }
+  async stop() { this.stopping = true; this.ready = false; await this.scheduler.stop(); if (this.pollTask) { await this.pollTask; this.pollTask = null; } await this.queue.stop(); if (this.server) await new Promise(r => this.server.close(r)); this.server = null; await this.queue.compact(); this.#hooks('stopped'); }
 }
 export async function durableOffset(path) { try { return Number(await readFile(path, 'utf8')) || 0; } catch (e) { if (e.code !== 'ENOENT') throw e; return 0; } }
 export async function saveOffset(path, offset) {

@@ -5,6 +5,7 @@ export class IntervalScheduler {
   #active = new Set();
   #parentSignal = null;
   #onParentAbort = null;
+  #stopping = null;
 
   add(task) {
     if (!task || typeof task.run !== 'function' || !Number.isFinite(task.everyMs) || task.everyMs <= 0) return;
@@ -12,7 +13,7 @@ export class IntervalScheduler {
   }
 
   start(parentSignal) {
-    if (this.#controller) return;
+    if (this.#controller || this.#stopping) return;
     const controller = new AbortController();
     this.#controller = controller;
     if (parentSignal?.aborted) {
@@ -43,6 +44,7 @@ export class IntervalScheduler {
   }
 
   async stop() {
+    if (this.#stopping) return this.#stopping;
     const controller = this.#controller;
     if (!controller) return;
     this.#controller = null;
@@ -54,6 +56,12 @@ export class IntervalScheduler {
     }
     this.#parentSignal = null;
     this.#onParentAbort = null;
-    await Promise.all([...this.#active]);
+    const stopping = Promise.all([...this.#active]).then(() => undefined);
+    this.#stopping = stopping;
+    try {
+      await stopping;
+    } finally {
+      if (this.#stopping === stopping) this.#stopping = null;
+    }
   }
 }
